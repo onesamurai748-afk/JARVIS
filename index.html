@@ -9,7 +9,8 @@
 <link rel="icon" href="icon-192.png">
 <link rel="apple-touch-icon" href="icon-192.png">
 <meta name="mobile-web-app-capable" content="yes">
-<link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@400;600&display=swap" rel="stylesheet">
+<link rel="preconnect" href="https://generativelanguage.googleapis.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@400;600&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
 <style>
 :root{color-scheme:dark;--bg:#04101f;--panel:#0a1d33;--line:#1b4a6e;--arc:#5ee7ff;--gold:#ffc857;--text:#e6f7ff}
 *{box-sizing:border-box;margin:0}
@@ -105,8 +106,10 @@ const load = (k, d) => { try { return JSON.parse(localStorage.getItem('j_' + k))
 const save = (k, v) => { try { localStorage.setItem('j_' + k, JSON.stringify(v)) } catch { $('status').textContent = 'Phone storage is blocked or full' } };
 let history = load('history', []), memory = load('memory', []), busy = false, rec = null;
 const names = { 'en-US': 'English', 'ur-Latn': 'Roman Urdu', 'ur-PK': 'Urdu (Urdu script)', 'hi-IN': 'Hindi (Devanagari script)' };
-// The second model is a backup if the first one is busy or over its free limit
-const MODELS = ['gemini-flash-latest', 'gemini-3.1-flash-lite'];
+// Fast models with minimal thinking. The second is a backup if the first is busy or over its free limit
+const MODELS = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
+const API = 'https://generativelanguage.googleapis.com/v1beta/models/';
+let chatAbort = null;
 
 $('lang').value = load('lang', 'en-US');
 $('lang').onchange = () => save('lang', $('lang').value);
@@ -124,65 +127,173 @@ function render() {
   history.forEach(m => bubble(m.role, m.text));
 }
 
+// Reads a streaming reply. Gives up only if nothing arrives for `idle` ms, so slow internet still works
+async function stream(model, body, onPart, signal, idle = 20000) {
+  const ac = new AbortController();
+  const stop = () => ac.abort();
+  signal?.addEventListener('abort', stop);
+  if (signal?.aborted) stop();
+  let timer;
+  const alive = () => { clearTimeout(timer); timer = setTimeout(stop, idle); };
+  try {
+    alive();
+    const r = await fetch(`${API}${model}:streamGenerateContent?alt=sse`, {
+      method: 'POST', signal: ac.signal,
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': load('key', '') },
+      body: JSON.stringify(body)
+    });
+    if (!r.ok) {
+      const data = await r.json().catch(() => ({}));
+      throw Object.assign(new Error(data.error?.message || r.status), { status: r.status });
+    }
+    const reader = r.body.getReader(), decoder = new TextDecoder();
+    let buf = '';
+    for (;;) {
+      const { value, done } = await reader.read();
+      alive();
+      buf += done ? decoder.decode() + '\n' : decoder.decode(value, { stream: true });
+      const lines = buf.split('\n');
+      buf = lines.pop();
+      for (const line of lines) {
+        if (!line.startsWith('data:')) continue;
+        const data = JSON.parse(line.slice(5));
+        if (data.error) throw new Error(data.error.message);
+        (data.candidates?.[0]?.content?.parts || []).forEach(p => { if (!p.thought) onPart(p); });
+      }
+      if (done) return;
+    }
+  } finally { clearTimeout(timer); signal?.removeEventListener('abort', stop); }
+}
+
+// Splits the reply so far into screen text, speech-engine text (SAY), and hidden tags
+function parseReply(raw, final) {
+  const out = { shown: [], say: [], mem: [], heard: '', sayFirst: false };
+  const lines = raw.split('\n');
+  lines.forEach((line, i) => {
+    const complete = final || i < lines.length - 1;
+    const tag = line.match(/^[ \t]*(MEMORY|HEARD|SAY):[ \t]*(.*)$/);
+    if (tag) {
+      const v = tag[2].trim();
+      if (!complete || !v) return;
+      if (tag[1] === 'MEMORY') out.mem.push(v);
+      else if (tag[1] === 'HEARD') out.heard = v;
+      else { if (!out.shown.join('').trim()) out.sayFirst = true; out.say.push(v); }
+    } else {
+      const t = line.trim();
+      if (!complete && t && ['MEMORY:', 'HEARD:', 'SAY:'].some(x => x.startsWith(t))) return;
+      out.shown.push(line);
+    }
+  });
+  out.text = out.sayFirst ? out.shown.map(x => x.trim()).filter(Boolean).join(' ') : out.shown.join('\n').trim();
+  return out;
+}
+
+// Length of the first meaningful sentence, or 0 if it is not complete yet
+function firstSentence(text) {
+  const re = /[.!?۔؟।](?=\s)|\n/g;
+  let m;
+  while ((m = re.exec(text))) if (m.index >= 20) return m.index + 1;
+  return 0;
+}
+
+// Only recent turns are sent. The full history and all saved facts stay on the phone
+function recentContext() {
+  const out = [];
+  let size = 0;
+  for (let i = history.length - 1; i >= 0 && out.length < 12; i--) {
+    size += history[i].text.length;
+    if (size > 6000 && out.length >= 2) break;
+    out.unshift(history[i]);
+  }
+  while (out.length && out[0].role !== 'user') out.shift();
+  return out;
+}
+
 async function ask(q, spoken = false) {
   q = q.trim();
   if (!q || busy) return;
   const key = load('key', '');
   if (!key) { $('settings').showModal(); return; }
   busy = true; stopSpeaking(); const mine = bubble('user', q); $('status').textContent = 'Thinking…';
+  const voice = createSpeaker(), ac = chatAbort = new AbortController();
 
-  const system = `You are JARVIS, a polite, witty personal assistant. ${langRule(spoken)} Your manner is calm, confident and authoritative, like a seasoned butler and strategist. Keep replies short because they are read aloud. No markdown. Now: ${new Date().toString()}.
+  const system = `You are JARVIS, a polite, witty personal assistant. ${langRule(spoken)} Your manner is calm, confident and authoritative, like a seasoned butler and strategist. Keep replies short because they are read aloud. Start with a direct first sentence. No markdown.
 You cannot control the phone or search the web; say so if asked.
 Known facts about the user:\n${memory.join('\n')}
-If the user tells you a new lasting fact about themselves or asks you to remember something, add a final line: MEMORY: <the fact>. Never save passwords or card numbers.`;
-  let recent = history.slice(-20);
-  const contents = [...recent, { role: 'user', text: q }].map(m => ({ role: m.role, parts: [{ text: m.text }] }));
+If the user tells you a new lasting fact about themselves or asks you to remember something, add a final line: MEMORY: <the fact>. Never save passwords or card numbers.
+Now: ${new Date().toString()}.`;
+  const contents = [...recentContext(), { role: 'user', text: q }].map(m => ({ role: m.role, parts: [{ text: m.text }] }));
+  const body = { systemInstruction: { parts: [{ text: system }] }, contents, generationConfig: { thinkingConfig: { thinkingLevel: 'minimal' } } };
 
-  let error = '';
+  let raw = '', reply = null, spokenLen = 0, error = '', cut = false;
+  const update = final => {
+    const p = parseReply(raw, final);
+    if (p.text) {
+      if (!reply) { reply = bubble('model', ''); $('status').textContent = ''; }
+      reply.textContent = p.text;
+      $('chat').scrollTop = $('chat').scrollHeight;
+    }
+    // Speak the first sentence at once; everything after it goes in one later request to save quota
+    const speech = p.sayFirst ? p.say.join(' ') : p.text;
+    if (!spokenLen && !final) {
+      const n = p.sayFirst ? (speech.length >= 20 ? speech.length : 0) : firstSentence(speech);
+      if (n) { spokenLen = n; voice.say(speech.slice(0, n)); }
+    }
+    if (final) {
+      voice.say(speech.slice(spokenLen) || (!spokenLen && !p.text ? 'Noted.' : ''));
+      voice.end();
+    }
+    return p;
+  };
+
   for (const model of MODELS) {
     try {
-      const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
-        body: JSON.stringify({ systemInstruction: { parts: [{ text: system }] }, contents })
-      });
-      const data = await r.json();
-      if (!r.ok) throw new Error(data.error?.message || r.status);
-      let a = (data.candidates?.[0]?.content?.parts || []).filter(p => !p.thought).map(p => p.text || '').join('');
-      let say = '', heardRoman = '';
-      a = a.replace(/^[ \t]*(MEMORY|HEARD|SAY):[ \t]*(.+)$/gm, (_, tag, v) => {
-        v = v.trim();
-        if (tag === 'MEMORY') { if (!memory.includes(v)) memory.push(v); }
-        else if (tag === 'SAY') say = v;
-        else heardRoman = v;
-        return '';
-      }).trim() || 'Noted.';
-      if (spoken && heardRoman && $('lang').value === 'ur-Latn') { q = heardRoman; mine.textContent = q; }
-      history.push({ role: 'user', text: q }, { role: 'model', text: a });
-      history = history.slice(-100);
-      save('history', history); save('memory', memory);
-      bubble('model', a); $('status').textContent = ''; busy = false;
-      speak(say || a);
-      return;
-    } catch (e) { error = e.message; }
+      await stream(model, body, part => { if (part.text) { raw += part.text; update(false); } }, ac.signal);
+      if (!raw.trim()) throw new Error('Empty reply');
+    } catch (e) {
+      error = e.message;
+      if (ac.signal.aborted) break;
+      if (raw) cut = true;                       // part of the answer arrived: keep it, do not ask twice
+      else if (e.status === 401 || e.status === 403 || /api key/i.test(error)) break;
+      else continue;
+    }
+    break;
   }
-  busy = false; $('status').textContent = '';
-  bubble('model', 'I could not get an answer. Check your internet and key, or wait a minute. Details: ' + error);
-  $('text').value = q;
+  busy = false;
+  if (ac.signal.aborted) { $('status').textContent = ''; return; }
+  if (!raw.trim()) {
+    $('status').textContent = '';
+    voice.end();
+    bubble('model', 'I could not get an answer. Check your internet and key, or wait a minute. Details: ' + error);
+    $('text').value = q;
+    return;
+  }
+  if (cut) raw = raw.slice(0, raw.lastIndexOf('\n') > 0 && /(^|\n)[ \t]*MEMORY:[^\n]*$/.test(raw) ? raw.lastIndexOf('\n') : raw.length) + '\n';
+  if (!reply) $('status').textContent = '';
+  const p = update(true);
+  p.mem.forEach(f => { if (!memory.includes(f)) memory.push(f); });
+  if (spoken && p.heard && $('lang').value === 'ur-Latn') { q = p.heard; mine.textContent = q; }
+  const a = p.text || p.say.join(' ') || 'Noted.';
+  if (!reply) bubble('model', a); else reply.textContent = a;
+  history.push({ role: 'user', text: q }, { role: 'model', text: a });
+  history = history.slice(-100);
+  save('history', history); save('memory', memory);
+  if (cut) $('status').textContent = 'Connection dropped, the reply may be incomplete';
 }
 
 function langRule(spoken) {
   const lang = $('lang').value;
   if (lang === 'ur-PK' || lang === 'hi-IN') return `Reply in ${names[lang]}.`;
-  let r = 'Match the language of the latest user message: if it is English, reply in English; if it is Urdu (in Roman letters or Urdu script), reply in Roman Urdu (Urdu written with English letters). When you reply in Roman Urdu, add a line starting SAY: that holds the same whole reply in Urdu script, on one single line, for the speech engine.';
-  if (spoken && lang === 'ur-Latn') r += ' The latest message came from speech recognition. Add a line starting HEARD: with exactly what the user said, written in Roman letters (English words in normal English spelling). Do not translate it.';
+  let r = 'Match the language of the latest user message: if it is English, reply in English; if it is Urdu (in Roman letters or Urdu script), reply in natural, everyday Roman Urdu (Urdu written with English letters). Only when you reply in Roman Urdu, write each sentence as two lines: first a line starting SAY: with that sentence in Urdu script for the speech engine, then a line with the same sentence in Roman Urdu. Never use SAY: for English replies.';
+  if (spoken && lang === 'ur-Latn') r += ' The latest message came from speech recognition. Make the very first line of your reply start with HEARD: followed by exactly what the user said, written in Roman letters (English words in normal English spelling). Do not translate it.';
   return r;
 }
 
 // ---------- Voice ----------
 const TTS_MODELS = ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts'];
 const STYLE = 'deep, mature, calm, confident and authoritative, unhurried';
-let ctx = null, gain = null, analyser = null, source = null, turn = 0, speaking = false;
+let ctx = null, gain = null, analyser = null, turn = 0, speaking = false, ttsAbort = null;
+const sources = new Set();
 const volume = () => load('volume', 90) / 100;
 
 // Android only allows sound after a tap, so this runs on every tap that may lead to speech
@@ -198,78 +309,136 @@ function unlockAudio() {
 }
 
 function setSpeaking(on) {
+  const was = speaking;
   speaking = on;
   $('mic').classList.toggle('speaking', on);
-  if (on) requestAnimationFrame(drawWave); else clearWave();
+  if (on) { if (!was) requestAnimationFrame(drawWave); } else clearWave();
 }
 
 function stopSpeaking() {
   turn++;
-  if (source) { source.onended = null; try { source.stop(); } catch {} source = null; }
+  ttsAbort?.abort();
+  sources.forEach(s => { s.onended = null; try { s.stop(); } catch {} });
+  sources.clear();
   window.speechSynthesis?.cancel();
+  phoneQueue = 0;
   setSpeaking(false);
 }
 
-async function ttsAudio(text, voiceName) {
-  let last;
-  for (const model of TTS_MODELS) {
-    try {
-      const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
-        method: 'POST',
-        signal: AbortSignal.timeout(25000),
-        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': load('key', '') },
-        body: JSON.stringify({
-          contents: [{ role: 'user', parts: [{ text, speechMetadata: { style: STYLE } }] }],
-          generationConfig: { responseModalities: ['AUDIO'], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName } } } }
-        })
-      });
-      const data = await r.json();
-      if (!r.ok) throw new Error(data.error?.message || r.status);
-      const part = data.candidates?.[0]?.content?.parts?.find(p => p.inlineData);
-      if (!part) throw new Error('No audio returned');
-      return part.inlineData;
-    } catch (e) { last = e; }
-  }
-  throw last;
-}
-
-// Gemini sends a WAV file; raw PCM (16-bit, 24 kHz) is handled too
-async function toBuffer({ data, mimeType = '' }) {
-  const bytes = Uint8Array.from(atob(data), c => c.charCodeAt(0));
-  if (String.fromCharCode(...bytes.slice(0, 4)) === 'RIFF') return ctx.decodeAudioData(bytes.buffer);
-  const pcm = new Int16Array(bytes.buffer, 0, bytes.length >> 1);
-  const buf = ctx.createBuffer(1, pcm.length, +(mimeType.match(/rate=(\d+)/)?.[1] || 24000));
-  buf.getChannelData(0).set(Float32Array.from(pcm, v => v / 32768));
-  return buf;
-}
-
-async function speak(text) {
-  stopSpeaking();
-  if (!load('voice', true)) return;
-  text = text.replace(/[*#`_<>]/g, '');
-  const mine = turn, voiceName = load('voiceName', 'Charon');
-  if (voiceName !== 'phone' && load('key', '') && ctx) {
-    $('status').textContent = 'Preparing voice…';
-    try {
-      const buf = await toBuffer(await ttsAudio(text, voiceName));
-      if (mine !== turn) return;
-      await ctx.resume();
-      source = ctx.createBufferSource();
-      source.buffer = buf; source.connect(analyser);
-      gain.gain.value = volume();
-      source.onended = () => { source = null; setSpeaking(false); };
-      source.start(); setSpeaking(true);
-      $('status').textContent = '';
-      return;
-    } catch (e) {
-      if (mine !== turn) return;
-      $('status').textContent = 'Gemini voice is unavailable, using the phone voice';
-      console.warn(e);
+// Downloads one piece of speech as it is generated; chunks can be played before it finishes
+function ttsSegment(text, voiceName, signal) {
+  const seg = { text, chunks: [], done: false, error: null, wake: null };
+  const body = {
+    contents: [{ role: 'user', parts: [{ text, speechMetadata: { style: STYLE } }] }],
+    generationConfig: { responseModalities: ['AUDIO'], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName } } } }
+  };
+  (async () => {
+    for (const model of TTS_MODELS) {
+      try {
+        await stream(model, body, p => { if (p.inlineData) { seg.chunks.push(p.inlineData); seg.wake?.(); } }, signal, 25000);
+        if (!seg.chunks.length) throw new Error('No audio returned');
+        seg.error = null;
+        break;
+      } catch (e) {
+        seg.error = e;
+        if (seg.chunks.length || signal.aborted) break;   // never replay audio already received
+      }
     }
-  }
-  phoneSpeak(text, mine);
+    seg.done = true; seg.wake?.();
+  })();
+  return seg;
 }
 
+// Plays raw PCM (16-bit, 24 kHz, mono) pieces back to back
+function pcmPlayer(mine) {
+  let at = 0, rest = new Uint8Array(0), held = [], heldTime = 0;
+  const flush = () => {
+    if (!held.length || mine !== turn) return;
+    if (at < ctx.currentTime) at = ctx.currentTime + 0.05;
+    for (const buf of held) {
+      const s = ctx.createBufferSource();
+      s.buffer = buf; s.connect(analyser);
+      s.onended = () => { sources.delete(s); if (!sources.size) setSpeaking(false); };
+      sources.add(s); s.start(at); at += buf.duration;
+    }
+    held = []; heldTime = 0;
+    gain.gain.value = volume();
+    if (!speaking) setSpeaking(true);
+    $('status').textContent = '';
+  };
+  return {
+    add({ data, mimeType = '' }) {
+      let bytes = Uint8Array.from(atob(data), c => c.charCodeAt(0));
+      if (String.fromCharCode(...bytes.subarray(0, 4)) === 'RIFF') bytes = bytes.subarray(44);
+      const all = new Uint8Array(rest.length + bytes.length);
+      all.set(rest); all.set(bytes, rest.length);
+      const n = all.length >> 1;
+      rest = all.slice(n * 2);
+      if (!n) return;
+      const view = new DataView(all.buffer), buf = ctx.createBuffer(1, n, +(mimeType.match(/rate=(\d+)/)?.[1] || 24000)), out = buf.getChannelData(0);
+      for (let i = 0; i < n; i++) out[i] = view.getInt16(i * 2, true) / 32768;
+      held.push(buf); heldTime += buf.duration;
+      // A small cushion avoids choppy sound on slow internet
+      if (heldTime >= (at > ctx.currentTime ? 0 : 0.35)) flush();
+    },
+    flush,
+    wait: () => new Promise(r => setTimeout(r, Math.max(0, at - ctx.currentTime) * 1000))
+  };
+}
+
+// One speaker per reply: say() queues text, end() marks the last piece
+function createSpeaker() {
+  const mine = turn, voiceName = load('voiceName', 'Charon');
+  const enabled = load('voice', true);
+  const cloud = enabled && voiceName !== 'phone' && load('key', '') && ctx;
+  const ac = ttsAbort = new AbortController();
+  const queue = [];
+  let ended = false, wake = null, fallback = false;
+  if (cloud) (async () => {
+    const player = pcmPlayer(mine);
+    await ctx.resume().catch(() => {});
+    while (mine === turn) {
+      const seg = queue.shift();
+      if (!seg) { if (ended) break; await new Promise(r => wake = r); continue; }
+      if (fallback) { phoneSpeak(seg.text, mine); continue; }
+      if (!sources.size && !seg.chunks.length) $('status').textContent = 'Preparing voice…';
+      let i = 0;
+      while (mine === turn) {
+        if (i < seg.chunks.length) player.add(seg.chunks[i++]);
+        else if (seg.done) break;
+        else await new Promise(r => seg.wake = r);
+      }
+      if (mine !== turn) return;
+      player.flush();
+      if (seg.error) {
+        console.warn(seg.error);
+        await player.wait();
+        if (mine !== turn) return;
+        $('status').textContent = 'Gemini voice is unavailable, using the phone voice';
+        fallback = true;
+        if (!seg.chunks.length) phoneSpeak(seg.text, mine);
+      }
+    }
+  })();
+  return {
+    say(text) {
+      text = text.replace(/[*#`_<>]/g, '').trim();
+      if (!text || !enabled || mine !== turn) return;
+      if (!cloud) return phoneSpeak(text, mine);
+      queue.push(fallback ? { text } : ttsSegment(text, voiceName, ac.signal));
+      wake?.();
+    },
+    end() { ended = true; wake?.(); }
+  };
+}
+
+function speak(text) {
+  stopSpeaking();
+  const s = createSpeaker();
+  s.say(text); s.end();
+}
+
+let phoneQueue = 0;
 function phoneSpeak(text, mine) {
   if (!window.speechSynthesis) { $('status').textContent = 'This browser cannot speak'; return; }
   const chosen = $('lang').value;
@@ -281,12 +450,13 @@ function phoneSpeak(text, mine) {
   if (voices.length && !voice) $('status').textContent = 'No voice for this language on your phone';
   // Short pieces stop Chrome from cutting off long speech
   const bits = text.match(/[^.!?۔।\n]+[.!?۔।]*/g) || [];
-  bits.forEach((bit, i) => {
+  bits.forEach(bit => {
     const u = new SpeechSynthesisUtterance(bit);
     u.lang = lang; if (voice) u.voice = voice;
     u.pitch = 0.6; u.rate = 0.95; u.volume = volume();
     u.onstart = () => { if (mine === turn && !speaking) setSpeaking(true); };
-    u.onend = u.onerror = () => { if (mine === turn && i === bits.length - 1) setSpeaking(false); };
+    phoneQueue++;
+    u.onend = u.onerror = () => { if (mine === turn && --phoneQueue <= 0) setSpeaking(false); };
     speechSynthesis.speak(u);
   });
 }
@@ -300,12 +470,12 @@ function drawWave(t) {
   c.height = c.clientHeight;
   const still = matchMedia('(prefers-reduced-motion:reduce)').matches;
   const data = new Uint8Array(64);
-  if (source && analyser) analyser.getByteFrequencyData(data);
+  if (sources.size && analyser) analyser.getByteFrequencyData(data);
   const n = 41, step = c.width / n;
   g.fillStyle = '#5ee7ff';
   for (let i = 0; i < n; i++) {
     const d = Math.abs(i - (n - 1) / 2);
-    const level = still ? 0.4 : source ? data[Math.floor(d * 1.6)] / 255 : 0.25 + 0.6 * Math.abs(Math.sin(t / 130 + d * 0.7) * Math.sin(t / 370 + d * 0.2));
+    const level = still ? 0.4 : sources.size ? data[Math.floor(d * 1.6)] / 255 : 0.25 + 0.6 * Math.abs(Math.sin(t / 130 + d * 0.7) * Math.sin(t / 370 + d * 0.2));
     const h = Math.max(3, level * c.height * (1 - d / n));
     g.fillRect(i * step + step * 0.25, (c.height - h) / 2, step * 0.5, h);
   }
@@ -343,7 +513,7 @@ $('mic').onclick = () => {
   r.lang = $('lang').value === 'ur-Latn' ? 'ur-PK' : $('lang').value;
   r.interimResults = true;
   let heard = '', failed = false;
-  r.onresult = e => { heard = [...e.results].map(x => x[0].transcript).join(''); $('text').value = heard; };
+  r.onresult = e => { heard = [...e.results].map(x => x[0].transcript).join(''); $('text').value = heard; if ([...e.results].every(x => x.isFinal)) r.stop(); };
   r.onerror = e => { failed = true; if (e.error !== 'aborted') $('status').textContent = e.error === 'not-allowed' ? 'Allow the microphone in Chrome site settings' : e.error === 'no-speech' ? 'I heard nothing. Tap and try again' : 'Voice error: ' + e.error; };
   r.onend = () => {
     rec = null; $('mic').classList.remove('on');
@@ -379,7 +549,7 @@ $('install').onclick = async () => {
   installEvent.prompt(); await installEvent.userChoice; installEvent = null;
 };
 document.addEventListener('visibilitychange', () => { if (document.hidden) { cancelListening(); stopSpeaking(); } });
-$('clear').onclick = () => { stopSpeaking(); history = []; save('history', history); render(); $('settings').close(); };
+$('clear').onclick = () => { chatAbort?.abort(); stopSpeaking(); history = []; save('history', history); render(); $('settings').close(); };
 paintControls();
 render();
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
