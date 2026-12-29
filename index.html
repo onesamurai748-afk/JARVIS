@@ -7,6 +7,8 @@
 <title>JARVIS</title>
 <link rel="manifest" href="manifest.json">
 <link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<meta name="mobile-web-app-capable" content="yes">
 <link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@400;600&display=swap" rel="stylesheet">
 <style>
 :root{color-scheme:dark;--bg:#04101f;--panel:#0a1d33;--line:#1b4a6e;--arc:#5ee7ff;--gold:#ffc857;--text:#e6f7ff}
@@ -32,6 +34,25 @@ form{display:flex;gap:8px;padding-bottom:10px}
 dialog{margin:auto;width:min(92vw,420px);background:var(--bg);color:var(--text);border:1px solid var(--arc);border-radius:12px;padding:16px}
 dialog>*{display:block;width:100%;margin-bottom:10px}
 a{color:var(--arc)}
+body{height:100vh;height:100dvh}
+h1{min-width:0;letter-spacing:.18em}
+header select{min-width:0;max-width:42vw}
+#controls{margin-top:10px}
+#chat{min-height:0}
+#controls{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:4px 0;font-size:.9rem}
+#controls button{min-height:44px}
+#controls button[aria-pressed="true"]{border-color:var(--arc);color:var(--arc)}
+#controls button[aria-pressed="false"]{opacity:.65}
+#controls label{display:flex;flex:1;gap:6px;align-items:center;min-width:140px}
+#vol{flex:1;min-width:0;padding:0;accent-color:var(--arc);height:44px}
+#wave{width:100%;height:44px;flex:none;display:block}
+#mic:disabled{opacity:.3;box-shadow:none;cursor:default}
+#mic.speaking{animation:ring 1.4s ease-out infinite}
+@keyframes ring{0%{box-shadow:0 0 0 0 rgba(94,231,255,.7),0 0 24px var(--arc)}100%{box-shadow:0 0 0 18px rgba(94,231,255,0),0 0 24px var(--arc)}}
+dialog{max-height:90dvh;overflow-y:auto}
+dialog input[type=checkbox]{width:auto}
+@media(max-height:640px){#mic{width:76px;height:76px;margin:4px auto}#wave{height:30px}}
+@media(prefers-reduced-motion:reduce){#mic.speaking{animation:none}}
 </style>
 </head>
 <body>
@@ -39,14 +60,21 @@ a{color:var(--arc)}
   <h1>JARVIS</h1>
   <select id="lang" aria-label="Language">
     <option value="en-US">English</option>
+    <option value="ur-Latn">Roman Urdu</option>
     <option value="ur-PK">اردو</option>
     <option value="hi-IN">हिन्दी</option>
   </select>
   <button id="gear">Settings</button>
 </header>
 <main id="chat" aria-live="polite"></main>
-<div id="status"></div>
+<canvas id="wave" aria-hidden="true"></canvas>
+<div id="status" role="status"></div>
 <button id="mic" aria-label="Talk to JARVIS"></button>
+<div id="controls">
+  <button id="micToggle" type="button"></button>
+  <button id="voiceToggle" type="button"></button>
+  <label>Volume <input id="vol" type="range" min="0" max="100" step="5"></label>
+</div>
 <form id="form"><input id="text" dir="auto" placeholder="Or type here" autocomplete="off"><button>Send</button></form>
 
 <dialog id="settings">
@@ -55,8 +83,19 @@ a{color:var(--arc)}
   <label for="mem">What JARVIS remembers about you (one fact per line)</label>
   <textarea id="mem" rows="6" dir="auto"></textarea>
   <label><input type="checkbox" id="voice"> Speak replies aloud</label>
+  <label for="vname">JARVIS voice</label>
+  <select id="vname">
+    <option value="Charon">Charon: deep and measured</option>
+    <option value="Algenib">Algenib: deep and gravelly</option>
+    <option value="Orus">Orus: firm</option>
+    <option value="Alnilam">Alnilam: firm and strong</option>
+    <option value="phone">Phone voice: instant, uses no quota</option>
+  </select>
+  <button id="test" type="button">Test voice</button>
+  <button id="install" type="button">Install app</button>
   <button id="save">Save</button>
   <button id="clear">Delete chat history</button>
+  <button id="close" type="button">Close</button>
 </dialog>
 
 <script>
@@ -65,7 +104,7 @@ const $ = id => document.getElementById(id);
 const load = (k, d) => { try { return JSON.parse(localStorage.getItem('j_' + k)) ?? d } catch { return d } };
 const save = (k, v) => { try { localStorage.setItem('j_' + k, JSON.stringify(v)) } catch { $('status').textContent = 'Phone storage is blocked or full' } };
 let history = load('history', []), memory = load('memory', []), busy = false, rec = null;
-const names = { 'en-US': 'English', 'ur-PK': 'Urdu (Urdu script)', 'hi-IN': 'Hindi (Devanagari script)' };
+const names = { 'en-US': 'English', 'ur-Latn': 'Roman Urdu', 'ur-PK': 'Urdu (Urdu script)', 'hi-IN': 'Hindi (Devanagari script)' };
 // The second model is a backup if the first one is busy or over its free limit
 const MODELS = ['gemini-flash-latest', 'gemini-3.1-flash-lite'];
 
@@ -77,6 +116,7 @@ function bubble(role, text) {
   d.className = 'm ' + role; d.dir = 'auto'; d.textContent = text;
   $('chat').append(d);
   $('chat').scrollTop = $('chat').scrollHeight;
+  return d;
 }
 function render() {
   $('chat').innerHTML = '';
@@ -84,14 +124,14 @@ function render() {
   history.forEach(m => bubble(m.role, m.text));
 }
 
-async function ask(q) {
+async function ask(q, spoken = false) {
   q = q.trim();
   if (!q || busy) return;
   const key = load('key', '');
   if (!key) { $('settings').showModal(); return; }
-  busy = true; bubble('user', q); $('status').textContent = 'Thinking…';
+  busy = true; stopSpeaking(); const mine = bubble('user', q); $('status').textContent = 'Thinking…';
 
-  const system = `You are JARVIS, a polite, witty personal assistant. Reply in ${names[$('lang').value]}. Keep replies short because they are read aloud. No markdown. Now: ${new Date().toString()}.
+  const system = `You are JARVIS, a polite, witty personal assistant. ${langRule(spoken)} Your manner is calm, confident and authoritative, like a seasoned butler and strategist. Keep replies short because they are read aloud. No markdown. Now: ${new Date().toString()}.
 You cannot control the phone or search the web; say so if asked.
 Known facts about the user:\n${memory.join('\n')}
 If the user tells you a new lasting fact about themselves or asks you to remember something, add a final line: MEMORY: <the fact>. Never save passwords or card numbers.`;
@@ -109,12 +149,20 @@ If the user tells you a new lasting fact about themselves or asks you to remembe
       const data = await r.json();
       if (!r.ok) throw new Error(data.error?.message || r.status);
       let a = (data.candidates?.[0]?.content?.parts || []).filter(p => !p.thought).map(p => p.text || '').join('');
-      a = a.replace(/^\s*MEMORY:\s*(.+)$/gm, (_, f) => { if (!memory.includes(f)) memory.push(f); return ''; }).trim() || 'Noted.';
+      let say = '', heardRoman = '';
+      a = a.replace(/^[ \t]*(MEMORY|HEARD|SAY):[ \t]*(.+)$/gm, (_, tag, v) => {
+        v = v.trim();
+        if (tag === 'MEMORY') { if (!memory.includes(v)) memory.push(v); }
+        else if (tag === 'SAY') say = v;
+        else heardRoman = v;
+        return '';
+      }).trim() || 'Noted.';
+      if (spoken && heardRoman && $('lang').value === 'ur-Latn') { q = heardRoman; mine.textContent = q; }
       history.push({ role: 'user', text: q }, { role: 'model', text: a });
       history = history.slice(-100);
       save('history', history); save('memory', memory);
       bubble('model', a); $('status').textContent = ''; busy = false;
-      speak(a);
+      speak(say || a);
       return;
     } catch (e) { error = e.message; }
   }
@@ -123,46 +171,216 @@ If the user tells you a new lasting fact about themselves or asks you to remembe
   $('text').value = q;
 }
 
-function speak(text) {
-  if (!load('voice', true) || !window.speechSynthesis) return;
-  speechSynthesis.cancel();
-  const lang = $('lang').value, short = lang.slice(0, 2);
+function langRule(spoken) {
+  const lang = $('lang').value;
+  if (lang === 'ur-PK' || lang === 'hi-IN') return `Reply in ${names[lang]}.`;
+  let r = 'Match the language of the latest user message: if it is English, reply in English; if it is Urdu (in Roman letters or Urdu script), reply in Roman Urdu (Urdu written with English letters). When you reply in Roman Urdu, add a line starting SAY: that holds the same whole reply in Urdu script, on one single line, for the speech engine.';
+  if (spoken && lang === 'ur-Latn') r += ' The latest message came from speech recognition. Add a line starting HEARD: with exactly what the user said, written in Roman letters (English words in normal English spelling). Do not translate it.';
+  return r;
+}
+
+// ---------- Voice ----------
+const TTS_MODELS = ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts'];
+const STYLE = 'deep, mature, calm, confident and authoritative, unhurried';
+let ctx = null, gain = null, analyser = null, source = null, turn = 0, speaking = false;
+const volume = () => load('volume', 90) / 100;
+
+// Android only allows sound after a tap, so this runs on every tap that may lead to speech
+function unlockAudio() {
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return;
+  if (!ctx) {
+    ctx = new AC();
+    gain = ctx.createGain(); analyser = ctx.createAnalyser(); analyser.fftSize = 128;
+    gain.connect(ctx.destination); analyser.connect(gain);
+  }
+  if (ctx.state === 'suspended') ctx.resume();
+}
+
+function setSpeaking(on) {
+  speaking = on;
+  $('mic').classList.toggle('speaking', on);
+  if (on) requestAnimationFrame(drawWave); else clearWave();
+}
+
+function stopSpeaking() {
+  turn++;
+  if (source) { source.onended = null; try { source.stop(); } catch {} source = null; }
+  window.speechSynthesis?.cancel();
+  setSpeaking(false);
+}
+
+async function ttsAudio(text, voiceName) {
+  let last;
+  for (const model of TTS_MODELS) {
+    try {
+      const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+        method: 'POST',
+        signal: AbortSignal.timeout(25000),
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': load('key', '') },
+        body: JSON.stringify({
+          contents: [{ role: 'user', parts: [{ text, speechMetadata: { style: STYLE } }] }],
+          generationConfig: { responseModalities: ['AUDIO'], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName } } } }
+        })
+      });
+      const data = await r.json();
+      if (!r.ok) throw new Error(data.error?.message || r.status);
+      const part = data.candidates?.[0]?.content?.parts?.find(p => p.inlineData);
+      if (!part) throw new Error('No audio returned');
+      return part.inlineData;
+    } catch (e) { last = e; }
+  }
+  throw last;
+}
+
+// Gemini sends a WAV file; raw PCM (16-bit, 24 kHz) is handled too
+async function toBuffer({ data, mimeType = '' }) {
+  const bytes = Uint8Array.from(atob(data), c => c.charCodeAt(0));
+  if (String.fromCharCode(...bytes.slice(0, 4)) === 'RIFF') return ctx.decodeAudioData(bytes.buffer);
+  const pcm = new Int16Array(bytes.buffer, 0, bytes.length >> 1);
+  const buf = ctx.createBuffer(1, pcm.length, +(mimeType.match(/rate=(\d+)/)?.[1] || 24000));
+  buf.getChannelData(0).set(Float32Array.from(pcm, v => v / 32768));
+  return buf;
+}
+
+async function speak(text) {
+  stopSpeaking();
+  if (!load('voice', true)) return;
+  text = text.replace(/[*#`_<>]/g, '');
+  const mine = turn, voiceName = load('voiceName', 'Charon');
+  if (voiceName !== 'phone' && load('key', '') && ctx) {
+    $('status').textContent = 'Preparing voice…';
+    try {
+      const buf = await toBuffer(await ttsAudio(text, voiceName));
+      if (mine !== turn) return;
+      await ctx.resume();
+      source = ctx.createBufferSource();
+      source.buffer = buf; source.connect(analyser);
+      gain.gain.value = volume();
+      source.onended = () => { source = null; setSpeaking(false); };
+      source.start(); setSpeaking(true);
+      $('status').textContent = '';
+      return;
+    } catch (e) {
+      if (mine !== turn) return;
+      $('status').textContent = 'Gemini voice is unavailable, using the phone voice';
+      console.warn(e);
+    }
+  }
+  phoneSpeak(text, mine);
+}
+
+function phoneSpeak(text, mine) {
+  if (!window.speechSynthesis) { $('status').textContent = 'This browser cannot speak'; return; }
+  const chosen = $('lang').value;
+  const lang = /[\u0600-\u06FF]/.test(text) ? 'ur-PK' : /[\u0900-\u097F]/.test(text) ? 'hi-IN' : chosen === 'ur-Latn' ? 'en-IN' : 'en-GB';
   const voices = speechSynthesis.getVoices();
-  const matches = voices.filter(v => v.lang.replace('_', '-').startsWith(short));
-  const voice = matches.find(v => v.lang.replace('_', '-') === lang) || matches[0];
-  if (voices.length && !voice) $('status').textContent = 'No voice for this language on your phone. See the guide.';
+  const norm = v => v.lang.replace('_', '-');
+  const matches = voices.filter(v => norm(v).startsWith(lang.slice(0, 2)));
+  const voice = matches.find(v => /\bmale\b|daniel|david|george|rishi/i.test(v.name)) || matches.find(v => norm(v) === lang) || matches[0];
+  if (voices.length && !voice) $('status').textContent = 'No voice for this language on your phone';
   // Short pieces stop Chrome from cutting off long speech
-  (text.replace(/[*#`_]/g, '').match(/[^.!?۔।\n]+[.!?۔।]*/g) || []).forEach(s => {
-    const u = new SpeechSynthesisUtterance(s);
+  const bits = text.match(/[^.!?۔।\n]+[.!?۔।]*/g) || [];
+  bits.forEach((bit, i) => {
+    const u = new SpeechSynthesisUtterance(bit);
     u.lang = lang; if (voice) u.voice = voice;
+    u.pitch = 0.6; u.rate = 0.95; u.volume = volume();
+    u.onstart = () => { if (mine === turn && !speaking) setSpeaking(true); };
+    u.onend = u.onerror = () => { if (mine === turn && i === bits.length - 1) setSpeaking(false); };
     speechSynthesis.speak(u);
   });
 }
 
+// ---------- Sound-wave animation ----------
+function clearWave() { const c = $('wave'); c.getContext('2d').clearRect(0, 0, c.width, c.height); }
+function drawWave(t) {
+  if (!speaking) return clearWave();
+  const c = $('wave'), g = c.getContext('2d');
+  if (c.width !== c.clientWidth) c.width = c.clientWidth;
+  c.height = c.clientHeight;
+  const still = matchMedia('(prefers-reduced-motion:reduce)').matches;
+  const data = new Uint8Array(64);
+  if (source && analyser) analyser.getByteFrequencyData(data);
+  const n = 41, step = c.width / n;
+  g.fillStyle = '#5ee7ff';
+  for (let i = 0; i < n; i++) {
+    const d = Math.abs(i - (n - 1) / 2);
+    const level = still ? 0.4 : source ? data[Math.floor(d * 1.6)] / 255 : 0.25 + 0.6 * Math.abs(Math.sin(t / 130 + d * 0.7) * Math.sin(t / 370 + d * 0.2));
+    const h = Math.max(3, level * c.height * (1 - d / n));
+    g.fillRect(i * step + step * 0.25, (c.height - h) / 2, step * 0.5, h);
+  }
+  requestAnimationFrame(drawWave);
+}
+
+// ---------- Microphone and controls ----------
+function paintControls() {
+  const mic = load('micOn', true), voice = load('voice', true);
+  $('micToggle').textContent = mic ? '🎙 Mic on' : '🎙 Mic off';
+  $('voiceToggle').textContent = voice ? '🔊 Voice on' : '🔇 Voice off';
+  $('micToggle').setAttribute('aria-pressed', mic);
+  $('voiceToggle').setAttribute('aria-pressed', voice);
+  $('mic').disabled = !mic;
+  $('voice').checked = voice;
+}
+function cancelListening() { if (rec) { rec.cancelled = true; rec.abort(); } }
+$('micToggle').onclick = () => {
+  const on = !load('micOn', true);
+  save('micOn', on); if (!on) cancelListening();
+  paintControls(); $('status').textContent = on ? 'Tap the circle to speak' : 'Microphone is off';
+};
+$('voiceToggle').onclick = () => { unlockAudio(); const on = !load('voice', true); save('voice', on); if (!on) { stopSpeaking(); $('status').textContent = ''; } paintControls(); };
+$('vol').value = load('volume', 90);
+$('vol').oninput = () => { save('volume', +$('vol').value); if (gain) gain.gain.value = volume(); };
+
 $('mic').onclick = () => {
+  if (!load('micOn', true)) return;
+  unlockAudio();
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   if (!SR) { $('status').textContent = 'Voice input needs Google Chrome'; return; }
   if (rec) { rec.stop(); return; }
-  window.speechSynthesis?.cancel();
-  rec = new SR();
-  rec.lang = $('lang').value;
-  rec.interimResults = true;
-  let heard = '';
-  rec.onresult = e => { heard = [...e.results].map(r => r[0].transcript).join(''); $('text').value = heard; };
-  rec.onerror = e => { $('status').textContent = e.error === 'not-allowed' ? 'Allow the microphone in Chrome site settings' : 'Voice error: ' + e.error; };
-  rec.onend = () => { rec = null; $('mic').classList.remove('on'); if (heard) { $('text').value = ''; $('status').textContent = ''; ask(heard); } };
-  rec.start();
+  stopSpeaking();
+  const r = new SR();
+  r.lang = $('lang').value === 'ur-Latn' ? 'ur-PK' : $('lang').value;
+  r.interimResults = true;
+  let heard = '', failed = false;
+  r.onresult = e => { heard = [...e.results].map(x => x[0].transcript).join(''); $('text').value = heard; };
+  r.onerror = e => { failed = true; if (e.error !== 'aborted') $('status').textContent = e.error === 'not-allowed' ? 'Allow the microphone in Chrome site settings' : e.error === 'no-speech' ? 'I heard nothing. Tap and try again' : 'Voice error: ' + e.error; };
+  r.onend = () => {
+    rec = null; $('mic').classList.remove('on');
+    if (r.cancelled) { $('text').value = ''; return; }
+    if (!failed) $('status').textContent = '';
+    if (heard && !busy) { $('text').value = ''; ask(heard, true); }
+  };
+  try { r.start(); } catch { $('status').textContent = 'The microphone is busy. Try again'; return; }
+  rec = r;
   $('mic').classList.add('on'); $('status').textContent = 'Listening…';
 };
 
-$('form').onsubmit = e => { e.preventDefault(); if (busy) return; const q = $('text').value; $('text').value = ''; ask(q); };
-$('gear').onclick = () => { $('key').value = load('key', ''); $('mem').value = memory.join('\n'); $('voice').checked = load('voice', true); $('settings').showModal(); };
+$('form').onsubmit = e => { e.preventDefault(); if (busy) return; unlockAudio(); cancelListening(); const q = $('text').value; $('text').value = ''; ask(q); };
+$('gear').onclick = () => { $('key').value = load('key', ''); $('mem').value = memory.join('\n'); $('voice').checked = load('voice', true); $('vname').value = load('voiceName', 'Charon'); $('settings').showModal(); };
 $('save').onclick = () => {
   save('key', $('key').value.trim());
   memory = $('mem').value.split('\n').map(s => s.trim()).filter(Boolean); save('memory', memory);
-  save('voice', $('voice').checked); $('settings').close();
+  save('voice', $('voice').checked); save('voiceName', $('vname').value);
+  if (!$('voice').checked) stopSpeaking();
+  paintControls(); $('settings').close();
 };
-$('clear').onclick = () => { history = []; save('history', history); render(); $('settings').close(); };
+$('close').onclick = () => $('settings').close();
+$('test').onclick = () => {
+  unlockAudio(); save('key', $('key').value.trim()); save('voiceName', $('vname').value); save('voice', true); paintControls(); $('settings').close();
+  speak($('lang').value === 'ur-Latn' ? 'سب سسٹم تیار ہیں، سر۔' : 'All systems are ready, sir.');
+};
+let installEvent = null;
+window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); installEvent = e; });
+window.addEventListener('appinstalled', () => { installEvent = null; });
+$('install').onclick = async () => {
+  $('settings').close();
+  if (!installEvent) { $('status').textContent = 'Already installed, or use Chrome menu ⋮ then Add to Home screen'; return; }
+  installEvent.prompt(); await installEvent.userChoice; installEvent = null;
+};
+document.addEventListener('visibilitychange', () => { if (document.hidden) { cancelListening(); stopSpeaking(); } });
+$('clear').onclick = () => { stopSpeaking(); history = []; save('history', history); render(); $('settings').close(); };
+paintControls();
 render();
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
 </script>
