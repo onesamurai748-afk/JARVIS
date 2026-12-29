@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#04101f">
+<title>JARVIS</title>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon-192.png">
+<link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@400;600&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:dark;--bg:#04101f;--panel:#0a1d33;--line:#1b4a6e;--arc:#5ee7ff;--gold:#ffc857;--text:#e6f7ff}
+*{box-sizing:border-box;margin:0}
+html,body{height:100%}
+body{background:radial-gradient(circle at 50% 100%,#0c2c4a,var(--bg) 60%);color:var(--text);font-family:'Chakra Petch',system-ui,sans-serif;display:flex;flex-direction:column;max-width:640px;margin:auto;padding:env(safe-area-inset-top) 12px env(safe-area-inset-bottom)}
+header{display:flex;gap:8px;align-items:center;padding:10px 0;border-bottom:1px solid var(--line)}
+h1{font-size:1.2rem;letter-spacing:.3em;color:var(--arc);flex:1}
+button,select,input,textarea{font:inherit;color:var(--text);background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:8px 10px}
+button{cursor:pointer}
+:focus-visible{outline:2px solid var(--gold)}
+#chat{flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:10px;padding:12px 0}
+.m{max-width:85%;padding:10px 13px;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.7}
+.model{border-left:3px solid var(--arc);background:var(--panel);align-self:flex-start}
+.user{border-right:3px solid var(--gold);background:#13243a;align-self:flex-end}
+#status{text-align:center;color:var(--arc);min-height:1.5em;font-size:.9rem}
+#mic{width:104px;height:104px;border-radius:50%;margin:8px auto;flex:none;border:3px solid var(--arc);background:radial-gradient(circle,#fff 0 12%,var(--arc) 24%,#0b4a66 45%,var(--bg) 46% 56%,#10415f 57%);box-shadow:0 0 24px var(--arc)}
+#mic.on{border-color:var(--gold);box-shadow:0 0 44px var(--gold);animation:p 1s infinite alternate}
+@keyframes p{to{transform:scale(1.07)}}
+@media(prefers-reduced-motion:reduce){#mic.on{animation:none}}
+form{display:flex;gap:8px;padding-bottom:10px}
+#text{flex:1;min-width:0}
+dialog{margin:auto;width:min(92vw,420px);background:var(--bg);color:var(--text);border:1px solid var(--arc);border-radius:12px;padding:16px}
+dialog>*{display:block;width:100%;margin-bottom:10px}
+a{color:var(--arc)}
+</style>
+</head>
+<body>
+<header>
+  <h1>JARVIS</h1>
+  <select id="lang" aria-label="Language">
+    <option value="en-US">English</option>
+    <option value="ur-PK">اردو</option>
+    <option value="hi-IN">हिन्दी</option>
+  </select>
+  <button id="gear">Settings</button>
+</header>
+<main id="chat" aria-live="polite"></main>
+<div id="status"></div>
+<button id="mic" aria-label="Talk to JARVIS"></button>
+<form id="form"><input id="text" dir="auto" placeholder="Or type here" autocomplete="off"><button>Send</button></form>
+
+<dialog id="settings">
+  <label for="key">Gemini API key (<a href="https://aistudio.google.com/apikey" target="_blank">get a free key</a>)</label>
+  <input id="key" type="password">
+  <label for="mem">What JARVIS remembers about you (one fact per line)</label>
+  <textarea id="mem" rows="6" dir="auto"></textarea>
+  <label><input type="checkbox" id="voice"> Speak replies aloud</label>
+  <button id="save">Save</button>
+  <button id="clear">Delete chat history</button>
+</dialog>
+
+<script>
+const $ = id => document.getElementById(id);
+// Saved on this phone only
+const load = (k, d) => { try { return JSON.parse(localStorage.getItem('j_' + k)) ?? d } catch { return d } };
+const save = (k, v) => { try { localStorage.setItem('j_' + k, JSON.stringify(v)) } catch { $('status').textContent = 'Phone storage is blocked or full' } };
+let history = load('history', []), memory = load('memory', []), busy = false, rec = null;
+const names = { 'en-US': 'English', 'ur-PK': 'Urdu (Urdu script)', 'hi-IN': 'Hindi (Devanagari script)' };
+// The second model is a backup if the first one is busy or over its free limit
+const MODELS = ['gemini-flash-latest', 'gemini-3.1-flash-lite'];
+
+$('lang').value = load('lang', 'en-US');
+$('lang').onchange = () => save('lang', $('lang').value);
+
+function bubble(role, text) {
+  const d = document.createElement('div');
+  d.className = 'm ' + role; d.dir = 'auto'; d.textContent = text;
+  $('chat').append(d);
+  $('chat').scrollTop = $('chat').scrollHeight;
+}
+function render() {
+  $('chat').innerHTML = '';
+  if (!history.length) bubble('model', 'Hello. I am JARVIS. Add your free key in Settings, then tap the circle and speak.');
+  history.forEach(m => bubble(m.role, m.text));
+}
+
+async function ask(q) {
+  q = q.trim();
+  if (!q || busy) return;
+  const key = load('key', '');
+  if (!key) { $('settings').showModal(); return; }
+  busy = true; bubble('user', q); $('status').textContent = 'Thinking…';
+
+  const system = `You are JARVIS, a polite, witty personal assistant. Reply in ${names[$('lang').value]}. Keep replies short because they are read aloud. No markdown. Now: ${new Date().toString()}.
+You cannot control the phone or search the web; say so if asked.
+Known facts about the user:\n${memory.join('\n')}
+If the user tells you a new lasting fact about themselves or asks you to remember something, add a final line: MEMORY: <the fact>. Never save passwords or card numbers.`;
+  let recent = history.slice(-20);
+  const contents = [...recent, { role: 'user', text: q }].map(m => ({ role: m.role, parts: [{ text: m.text }] }));
+
+  let error = '';
+  for (const model of MODELS) {
+    try {
+      const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+        body: JSON.stringify({ systemInstruction: { parts: [{ text: system }] }, contents })
+      });
+      const data = await r.json();
+      if (!r.ok) throw new Error(data.error?.message || r.status);
+      let a = (data.candidates?.[0]?.content?.parts || []).filter(p => !p.thought).map(p => p.text || '').join('');
+      a = a.replace(/^\s*MEMORY:\s*(.+)$/gm, (_, f) => { if (!memory.includes(f)) memory.push(f); return ''; }).trim() || 'Noted.';
+      history.push({ role: 'user', text: q }, { role: 'model', text: a });
+      history = history.slice(-100);
+      save('history', history); save('memory', memory);
+      bubble('model', a); $('status').textContent = ''; busy = false;
+      speak(a);
+      return;
+    } catch (e) { error = e.message; }
+  }
+  busy = false; $('status').textContent = '';
+  bubble('model', 'I could not get an answer. Check your internet and key, or wait a minute. Details: ' + error);
+  $('text').value = q;
+}
+
+function speak(text) {
+  if (!load('voice', true) || !window.speechSynthesis) return;
+  speechSynthesis.cancel();
+  const lang = $('lang').value, short = lang.slice(0, 2);
+  const voices = speechSynthesis.getVoices();
+  const matches = voices.filter(v => v.lang.replace('_', '-').startsWith(short));
+  const voice = matches.find(v => v.lang.replace('_', '-') === lang) || matches[0];
+  if (voices.length && !voice) $('status').textContent = 'No voice for this language on your phone. See the guide.';
+  // Short pieces stop Chrome from cutting off long speech
+  (text.replace(/[*#`_]/g, '').match(/[^.!?۔।\n]+[.!?۔।]*/g) || []).forEach(s => {
+    const u = new SpeechSynthesisUtterance(s);
+    u.lang = lang; if (voice) u.voice = voice;
+    speechSynthesis.speak(u);
+  });
+}
+
+$('mic').onclick = () => {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) { $('status').textContent = 'Voice input needs Google Chrome'; return; }
+  if (rec) { rec.stop(); return; }
+  window.speechSynthesis?.cancel();
+  rec = new SR();
+  rec.lang = $('lang').value;
+  rec.interimResults = true;
+  let heard = '';
+  rec.onresult = e => { heard = [...e.results].map(r => r[0].transcript).join(''); $('text').value = heard; };
+  rec.onerror = e => { $('status').textContent = e.error === 'not-allowed' ? 'Allow the microphone in Chrome site settings' : 'Voice error: ' + e.error; };
+  rec.onend = () => { rec = null; $('mic').classList.remove('on'); if (heard) { $('text').value = ''; $('status').textContent = ''; ask(heard); } };
+  rec.start();
+  $('mic').classList.add('on'); $('status').textContent = 'Listening…';
+};
+
+$('form').onsubmit = e => { e.preventDefault(); if (busy) return; const q = $('text').value; $('text').value = ''; ask(q); };
+$('gear').onclick = () => { $('key').value = load('key', ''); $('mem').value = memory.join('\n'); $('voice').checked = load('voice', true); $('settings').showModal(); };
+$('save').onclick = () => {
+  save('key', $('key').value.trim());
+  memory = $('mem').value.split('\n').map(s => s.trim()).filter(Boolean); save('memory', memory);
+  save('voice', $('voice').checked); $('settings').close();
+};
+$('clear').onclick = () => { history = []; save('history', history); render(); $('settings').close(); };
+render();
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
+</script>
+</body>
+</html>
