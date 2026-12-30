@@ -1,6 +1,6 @@
 // Gets the newest files when online, and uses the saved copy when offline
-const CACHE = 'jarvis-v3';
-const FILES = ['./', 'index.html', 'manifest.json', 'icon-192.png', 'icon-512.png', 'icon-maskable-512.png'];
+const CACHE = 'jarvis-v4';
+const FILES = ['./', 'index.html', 'native.js', 'manifest.json', 'icon-192.png', 'icon-512.png', 'icon-maskable-512.png'];
 self.addEventListener('install', e => {
   self.skipWaiting();
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES)));

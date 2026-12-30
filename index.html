@@ -95,10 +95,13 @@ dialog input[type=checkbox]{width:auto}
   <button id="test" type="button">Test voice</button>
   <button id="install" type="button">Install app</button>
   <button id="save">Save</button>
+  <button id="backup" type="button">Copy backup (chat + memory)</button>
+  <button id="restore" type="button">Restore backup</button>
   <button id="clear">Delete chat history</button>
   <button id="close" type="button">Close</button>
 </dialog>
 
+<script src="native.js"></script>
 <script>
 const $ = id => document.getElementById(id);
 // Saved on this phone only
@@ -218,12 +221,14 @@ async function ask(q, spoken = false) {
   const voice = createSpeaker(), ac = chatAbort = new AbortController();
 
   const system = `You are JARVIS, a polite, witty personal assistant. ${langRule(spoken)} Your manner is calm, confident and authoritative, like a seasoned butler and strategist. Keep replies short because they are read aloud. Start with a direct first sentence. No markdown.
-You cannot control the phone or search the web; say so if asked.
+${window.PHONE_TOOLS ? 'You can act on this Android phone only through the given functions. When asked for such an action, always call the function, even if history shows it was done before. You cannot read messages, tap inside other apps or send anything yourself.' : 'You cannot control the phone or search the web; say so if asked.'}
 Known facts about the user:\n${memory.join('\n')}
 If the user tells you a new lasting fact about themselves or asks you to remember something, add a final line: MEMORY: <the fact>. Never save passwords or card numbers.
 Now: ${new Date().toString()}.`;
   const contents = [...recentContext(), { role: 'user', text: q }].map(m => ({ role: m.role, parts: [{ text: m.text }] }));
   const body = { systemInstruction: { parts: [{ text: system }] }, contents, generationConfig: { thinkingConfig: { thinkingLevel: 'minimal' } } };
+  if (window.PHONE_TOOLS) body.tools = window.PHONE_TOOLS;
+  let calls = [];
 
   let raw = '', reply = null, spokenLen = 0, error = '', cut = false;
   const update = final => {
@@ -248,12 +253,12 @@ Now: ${new Date().toString()}.`;
 
   for (const model of MODELS) {
     try {
-      await stream(model, body, part => { if (part.text) { raw += part.text; update(false); } }, ac.signal);
-      if (!raw.trim()) throw new Error('Empty reply');
+      await stream(model, body, part => { if (part.functionCall) calls.push(part.functionCall); if (part.text) { raw += part.text; update(false); } }, ac.signal);
+      if (!raw.trim() && !calls.length) throw new Error('Empty reply');
     } catch (e) {
       error = e.message;
       if (ac.signal.aborted) break;
-      if (raw) cut = true;                       // part of the answer arrived: keep it, do not ask twice
+      if (raw || calls.length) cut = true;                       // part of the answer arrived: keep it, do not ask twice
       else if (e.status === 401 || e.status === 403 || /api key/i.test(error)) break;
       else continue;
     }
@@ -261,7 +266,7 @@ Now: ${new Date().toString()}.`;
   }
   busy = false;
   if (ac.signal.aborted) { $('status').textContent = ''; return; }
-  if (!raw.trim()) {
+  if (!raw.trim() && !calls.length) {
     $('status').textContent = '';
     voice.end();
     bubble('model', 'I could not get an answer. Check your internet and key, or wait a minute. Details: ' + error);
@@ -270,6 +275,17 @@ Now: ${new Date().toString()}.`;
   }
   if (cut) raw = raw.slice(0, raw.lastIndexOf('\n') > 0 && /(^|\n)[ \t]*MEMORY:[^\n]*$/.test(raw) ? raw.lastIndexOf('\n') : raw.length) + '\n';
   if (!reply) $('status').textContent = '';
+  if (calls.length) {
+    voice.end(); $('status').textContent = '';
+    if (cut) calls = [];   // never act on a half-received request
+    const done = [];
+    for (const c of calls) done.push(await window.runPhone(c));
+    const text = done.join('\n') || 'The connection dropped, so I did nothing.';
+    if (reply) reply.textContent = text; else bubble('model', text);
+    history.push({ role: 'user', text: q }, { role: 'model', text });
+    history = history.slice(-100); save('history', history);
+    return;
+  }
   const p = update(true);
   p.mem.forEach(f => { if (!memory.includes(f)) memory.push(f); });
   if (spoken && p.heard && $('lang').value === 'ur-Latn') { q = p.heard; mine.textContent = q; }
@@ -535,6 +551,20 @@ $('save').onclick = () => {
   if (!$('voice').checked) stopSpeaking();
   paintControls(); $('settings').close();
 };
+$('backup').onclick = async () => {
+  try { await navigator.clipboard.writeText(JSON.stringify({ history, memory })); $('status').textContent = 'Backup copied (API key not included)'; }
+  catch { $('status').textContent = 'Could not copy'; }
+  $('settings').close();
+};
+$('restore').onclick = () => {
+  const t = prompt('Paste your backup. It replaces the current chat and memory.'); if (!t) return;
+  try {
+    const d = JSON.parse(t);
+    if (!Array.isArray(d.memory) || !Array.isArray(d.history) || !d.history.every(m => typeof m.text === 'string' && ['user', 'model'].includes(m.role))) throw 0;
+    history = d.history; memory = d.memory.map(String); save('history', history); save('memory', memory); render(); $('status').textContent = 'Backup restored';
+  } catch { $('status').textContent = 'That backup is not complete or not valid'; }
+  $('settings').close();
+};
 $('close').onclick = () => $('settings').close();
 $('test').onclick = () => {
   unlockAudio(); save('key', $('key').value.trim()); save('voiceName', $('vname').value); save('voice', true); paintControls(); $('settings').close();
@@ -552,7 +582,7 @@ document.addEventListener('visibilitychange', () => { if (document.hidden) { can
 $('clear').onclick = () => { chatAbort?.abort(); stopSpeaking(); history = []; save('history', history); render(); $('settings').close(); };
 paintControls();
 render();
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
+if (!window.Android && 'serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
 </script>
 </body>
 </html>
